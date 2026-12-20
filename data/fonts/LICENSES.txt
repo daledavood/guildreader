@@ -1,0 +1,10 @@
+Fonts in this folder, each under its own open licence (as stated inside the font file):
+
+  CourierPrime-Bold.ttf: SIL Open Font License 1.1 - The Courier Prime Project Authors
+  LiberationSans.ttf: SIL Open Font License 1.1 - Google Corporation, Red Hat, Inc.
+  BeVietnamPro-Bold.ttf: SIL Open Font License 1.1 - The Be Vietnam Pro Project Authors
+  texgyreheros-regular.otf: GUST Font License - B. Jackowski and J.M. Nowacki (TeX Gyre)
+  texgyreheros-bold.otf: GUST Font License - B. Jackowski and J.M. Nowacki (TeX Gyre)
+
+SIL Open Font License 1.1: https://openfontlicense.org
+GUST Font License: https://www.gust.org.pl/projects/e-foundry/licenses
