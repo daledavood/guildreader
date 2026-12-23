@@ -382,6 +382,7 @@ DIGIT_K = 0.85
 DIGIT_CLEAR = 1.75
 DIGITS_CLEAR = 2.0
 DIGIT_RMS = 0.10
+COUNT_CHECK_K = 0.97
 DIGIT_RMS_SMALL = 0.25
 DIGIT_TRACE = None
 _dfonts, _disks, _boxm = {}, {}, {}
@@ -627,7 +628,7 @@ def _rank_resid(gray, masks):
     return (gray.reshape(-1) - A @ coef).reshape(H, W), coef
 
 
-def rank_fine(img0, sx, sy, k):
+def rank_fine(img0, sx, sy, k, allowed=None):
     cands = {}
     for look, (path, prior) in RANK_LOOKS.items():
         cx, cy = sx + prior["d"][1] * k, sy + prior["d"][2] * k
@@ -644,6 +645,8 @@ def rank_fine(img0, sx, sy, k):
             kk = DIGIT_K
         st = (0.5 * kk, 0.5 * kk, 0.5 * kk, 0.2 * kk, 0.2 * kk)
         for t in list("123456789") + ["Max"]:
+            if allowed is not None and t not in allowed:
+                continue
             size, pcx, pcy = prior["Max" if t == "Max" else "d"]
             p = [size * kk, (sx + pcx * k - x0) * f, (sy + pcy * k - y0) * f, 0.0, 1.5 * kk]
             lim = [(p[0] * 0.9, p[0] * 1.1), (p[1] - 3 * kk, p[1] + 3 * kk), (p[2] - 3 * kk, p[2] + 3 * kk),
@@ -691,6 +694,70 @@ def rank_fine(img0, sx, sy, k):
         if o[1] != best[1] and cands[o][0] < 1.5 * sse:
             return None, f"the badge could be '{best[1]}' or, drawn the other way, '{o[1]}'", best[1], True
     return best[1], None, best[1], True
+
+
+BAR_IN = (-30, 24, 215, 42)
+BAR_READ = (-30, 22, 215, 44)
+BAR_ICON = (250, 5, 318, 68)
+BAR_TEXT = 0.08
+BAR_WHITE = 0.03
+ICON_GREEN = 0.08
+TIMER_RE = re.compile(r"(\d{1,3}d)?(\d{1,2}h)?(\d{1,2}m)?(\d{1,2}s)?")
+
+
+def skill_bar(img0, sx, sy, k):
+    H, W = img0.shape[:2]
+
+    def box(b):
+        return [int(round(v)) for v in (sx + b[0] * k, sy + b[1] * k, sx + b[2] * k, sy + b[3] * k)]
+    x0, y0, x1, y1 = box(BAR_IN)
+    if x0 < 0 or y0 < 0 or x1 > W or y1 > H or y1 - y0 < 6 or x1 - x0 < 40:
+        return None
+    w = img0[y0:y1, x0:x1].astype(np.int32)
+    g, r = w[..., 1], w[..., 2]
+    v = w.max(axis=2)
+    cyan = (g > 130) & (g - r > 50)
+    black = v < 45
+    white = w.min(axis=2) > 215
+    colc, colb = cyan.mean(axis=0) > 0.85, black.mean(axis=0) > 0.95
+    n = len(colc)
+    first_black = int(np.argmax(colb)) if colb.any() else n
+    plain = (colc | colb).mean() >= 0.95 and colc[first_black:].mean() <= 0.02 if first_black < n else colc.mean() >= 0.95
+    rows_vary = float(np.mean(np.std(v, axis=1)) / 255.0)
+    if plain:
+        state = "plain"
+    elif white.mean() > BAR_WHITE and cyan.mean() > 0.3:
+        state = "white text"
+    elif (cyan.mean() >= 0.45 and colb.mean() < 0.05 and rows_vary > BAR_TEXT and white.mean() <= BAR_WHITE):
+        state = "dark text"
+    else:
+        state = "unclear"
+    icon = None
+    ix0, iy0, ix1, iy1 = box(BAR_ICON)
+    if ix0 >= 0 and iy0 >= 0 and ix1 <= W and iy1 <= H and ix1 - ix0 > 8 and iy1 - iy0 > 8:
+        hsv = cv2.cvtColor(img0[iy0:iy1, ix0:ix1], cv2.COLOR_BGR2HSV).astype(np.int32)
+        green = ((hsv[..., 0] >= 35) & (hsv[..., 0] <= 72) & (hsv[..., 1] > 60) & (hsv[..., 2] > 120)).mean()
+        icon = bool(green > ICON_GREEN)
+    cx0, cy0, cx1, cy1 = box(BAR_READ)
+    crop = cv2.resize(img0[max(0, cy0):cy1, cx0:cx1], None, fx=3.0 / k, fy=3.0 / k, interpolation=cv2.INTER_CUBIC)
+    crop = cv2.copyMakeBorder(crop, 30, 30, 30, 30, cv2.BORDER_CONSTANT, value=(200, 245, 40))
+    return {"state": state, "icon": icon, "crop": crop}
+
+
+def promotion(bar, text):
+    if bar is None:
+        return None, "the skill bar is not in the picture"
+    t = re.sub(r"\s+", "", text or "").lower()
+    signs = [name for name, on in (("dark text on a full bar", bar["state"] == "dark text"),
+                                   ("a timer in the bar", bool(t) and TIMER_RE.fullmatch(t) is not None),
+                                   ("the pod icon", bar["icon"] is True)) if on]
+    if len(signs) >= 2:
+        return True, ", ".join(signs)
+    if not signs and bar["state"] in ("plain", "white text"):
+        return False, bar["state"]
+    if signs:
+        return None, f"only one sign of a promotion: {signs[0]}"
+    return None, "the skill bar is unclear"
 
 
 def template_read(glyphs, min_score, min_margin):
@@ -1289,7 +1356,15 @@ def read(src, label=None):
             jobs.append(strip)
             keys.append(("digits", "rank"))
             modes.append("line")
+    bar = skill_bar(img0, sx * s0, sy * s0, k * s0)
+    if bar is not None:
+        save_debug(f"{name}_bar", bar["crop"])
+        jobs.append(bar["crop"])
+        keys.append("bar")
+        modes.append("line")
     res = dict(zip(range(len(jobs)), ocr_arrays(jobs, modes)))
+    promo, promo_why = promotion(bar, " ".join(l["text"] for i, key in enumerate(keys) if key == "bar"
+                                               for l in res[i]))
     lines = res[0]
     for l in lines:
         for w in l["words"]:
@@ -1527,7 +1602,12 @@ def read(src, label=None):
             digit["count"] = (None, fails)
     fine_note = "read by drawing it in the game's font at the picture's own size"
     count_note = None
-    if digit["count"][0] is None and count_box is not None:
+    if digit["count"][0] is not None and count_box is not None and k * s0 < COUNT_CHECK_K:
+        v, _, guess, fit_ok = count_fine(img0, [(c + 0.5) * s0 for c in count_box], k * s0)
+        if fit_ok and guess != digit["count"][0]:
+            digit["count"] = (None, f"the shape checks read '{digit['count'][0]}', but drawn in the game's font "
+                                    f"it looks like '{guess}'")
+    elif digit["count"][0] is None and count_box is not None:
         v, fwhy, _, _ = count_fine(img0, [(c + 0.5) * s0 for c in count_box], k * s0)
         clean = {w for w, _ in count_tries.values() if w is not None}
         if v is not None and clean - {v}:
@@ -1544,34 +1624,52 @@ def read(src, label=None):
     else:
         out["count"] = field(int(t), "ok", **({"note": count_note} if count_note else {}))
 
-    rank_note = None
-    if digit["rank"][0] is None and digit["rank"][1] != "outside the picture":
-        v, fwhy, _, _ = rank_fine(img0, sx * s0, sy * s0, k * s0)
-        if v is not None:
-            digit["rank"], rank_note = (v, None), fine_note
-        else:
-            digit["rank"] = (None, f"{digit['rank'][1]}; drawn in the game's font: {fwhy}")
-    t, why = digit["rank"]
     maxr = top = None
     if unit_names:
         mine = [u for u in units if u["name"] in unit_names and u["ranks"]]
         rs = {u["ranks"] for u in mine if u["grows"]} or {u["ranks"] for u in mine}
         maxr = next(iter(rs)) if len(rs) == 1 else None
         top = max(rs) if rs else None
+    rank_note = None
+    if digit["rank"][0] is None and digit["rank"][1] != "outside the picture":
+        v, fwhy, _, _ = rank_fine(img0, sx * s0, sy * s0, k * s0,
+                                  {str(i) for i in range(1, top)} if promo and top else None)
+        if v is not None:
+            digit["rank"], rank_note = (v, None), fine_note
+        else:
+            digit["rank"] = (None, f"{digit['rank'][1]}; drawn in the game's font: {fwhy}")
+    t, why = digit["rank"]
+    notes_r = [rank_note] if rank_note else []
+    badge_read = False
     if t is None:
         out["rank"] = field(why="rank badge: " + why)
     elif t == "Max":
-        out["rank"] = (field(maxr, "ok", badge="Max", **({"note": rank_note} if rank_note else {})) if maxr else
-                       field(why="badge says Max, but the unit's top rank isn't certain"
-                             + (f" (game has versions with {sorted(rs)} ranks)" if top else ""), badge="Max"))
-    elif re.fullmatch(r"[1-9]\d?", t) and top and int(t) <= top:
-        out["rank"] = field(int(t), "ok", **({"note": rank_note} if rank_note else {}))
-    elif re.fullmatch(r"[1-9]\d?", t) and not top:
-        out["rank"] = field(int(t), "ok", note="unit's number of ranks not known, so not cross-checked")
+        if promo:
+            out["rank"] = field(why=f"the badge says Max, but the skill bar shows a promotion ({promo_why})", badge="Max")
+        else:
+            out["rank"] = (field(maxr, "ok", badge="Max", **({"note": rank_note} if rank_note else {})) if maxr else
+                           field(why="badge says Max, but the unit's top rank isn't certain"
+                                 + (f" (game has versions with {sorted(rs)} ranks)" if top else ""), badge="Max"))
+    elif re.fullmatch(r"[1-9]\d?", t) and (not top or int(t) <= top):
+        shown = int(t)
+        if not top:
+            notes_r.append("unit's number of ranks not known, so not cross-checked")
+        if promo is None:
+            badge_read = True
+            out["rank"] = field(why=f"the badge shows {shown}, but can't tell whether the unit is being promoted "
+                                    f"({promo_why})", badge=t)
+        elif promo and top and shown + 1 > top:
+            out["rank"] = field(why=f"the badge reads {shown} and the unit is being promoted, but it has only "
+                                    f"{top} ranks", badge=t)
+        elif promo:
+            notes_r.append(f"being promoted ({promo_why}): the badge shows {shown}")
+            out["rank"] = field(shown + 1, "ok", promoting=True, badge=t, note="; ".join(notes_r))
+        else:
+            out["rank"] = field(shown, "ok", **({"note": "; ".join(notes_r)} if notes_r else {}))
     else:
         out["rank"] = field(why=f"rank badge read as '{t}'" + (f", but this unit has at most {top} ranks" if top else ""))
     confirmed = out["unit"]["status"] == "ok" and (len(out["unit"]["checked_by"]) >= 2 or count_box is not None
-                                                   or out["rank"]["status"] == "ok")
+                                                   or out["rank"]["status"] == "ok" or badge_read)
     if dlg_score < DIALOG_SURE_SCORE and not confirmed:
         why = (f"the dialog was only found loosely ({dlg_score:.2f}) and nothing confirmed it (two unit "
                "clues, or one plus the count box or the rank badge where they belong), so the positions may be wrong")
